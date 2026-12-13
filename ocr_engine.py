@@ -648,6 +648,11 @@ def perform_ocr(image_input, img_size=None, custom_merge_factor=None, config_ove
                     if round(config.get("vertical_merge_factor", 0.8), 2) != round(effective_merge_factor, 2):
                         config["vertical_merge_factor"] = round(effective_merge_factor, 2)
                         mw.addonManager.writeConfig(addon_module, config)
+                        try:
+                            from .editor_integration import clear_cache
+                            clear_cache()
+                        except Exception:
+                            pass
                 except Exception:
                     pass
         else:
@@ -809,6 +814,9 @@ def _parse_and_clean_lines(data, img_size, config):
     stripping leader-line bounding box inflation and diagram artifacts.
     """
     img_w, img_h = img_size
+    min_w = config.get('min_width', 4)
+    min_h = config.get('min_height', 4)
+    min_area = img_w * img_h * config.get('min_area_percent', 0.0001)
     raw_lines = {}
 
     for i in range(len(data['text'])):
@@ -906,6 +914,11 @@ def _parse_and_clean_lines(data, img_size, config):
         t = min(w['top'] for w in valid_words)
         r = max(w['left'] + w['width'] for w in valid_words)
         b = max(w['top'] + w['height'] for w in valid_words)
+        bw = r - l
+        bh = b - t
+
+        if bw < min_w or bh < min_h or (bw * bh) < min_area:
+            continue
 
         line_text = ' '.join(w['text'] for w in valid_words)
         avg_conf = sum(w['conf'] for w in valid_words) / len(valid_words)
@@ -915,8 +928,8 @@ def _parse_and_clean_lines(data, img_size, config):
             'conf': avg_conf,
             'left': l,
             'top': t,
-            'width': r - l,
-            'height': b - t,
+            'width': bw,
+            'height': bh,
             'right': r,
             'bottom': b,
             'words': valid_words,

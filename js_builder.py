@@ -39,6 +39,7 @@ def build_injection_javascript(config):
         window.AutoIOAddon = {{
             observer: null,              // MutationObserver for initial button addition
             resetIntercepted: false,     // Track if we've wrapped resetIOImage
+            listenersBound: false,       // Guard document-level listeners across re-injections
             ocrPending: false,           // Prevent concurrent OCR requests
             config: {{
                 topPaddingPercent: 0.0,  // Python box_padding already handles padding without creating overlaps
@@ -355,6 +356,8 @@ def build_injection_javascript(config):
 
         function createPopover() {{
             if (popover) return popover;
+            const stale = document.getElementById('auto-detect-popover');
+            if (stale) stale.remove();
 
             popover = document.createElement('div');
             popover.id = 'auto-detect-popover';
@@ -489,19 +492,6 @@ def build_injection_javascript(config):
 
         mergeBtn.addEventListener('wheel', handleWheelAdjust, {{ passive: false }});
 
-        // Close on outside click or escape
-        document.addEventListener('click', (e) => {{
-            if (popover && popover.style.display === 'block' && !popover.contains(e.target) && e.target !== mergeBtn) {{
-                closePopover();
-            }}
-        }});
-
-        document.addEventListener('keydown', (e) => {{
-            if (e.key === 'Escape' && popover && popover.style.display === 'block') {{
-                closePopover();
-            }}
-        }});
-
         // Add to toolbar at the end
         toolbar.appendChild(container);
 
@@ -527,7 +517,7 @@ def build_injection_javascript(config):
         }}
     }}
 
-    // Global keyboard shortcut (configurable)
+    // Global keyboard shortcut & popover dismissal (bound once per WebView)
     function parseShortcut(str) {{
         const parts = str.toLowerCase().split('+');
         const key = parts.pop();
@@ -540,21 +530,40 @@ def build_injection_javascript(config):
         }};
     }}
 
-    const shortcut = parseShortcut(addon.config.shortcut);
+    if (!addon.listenersBound) {{
+        addon.listenersBound = true;
 
-    document.addEventListener('keydown', (e) => {{
-        if (e.ctrlKey === shortcut.ctrl
-            && e.shiftKey === shortcut.shift
-            && e.altKey === shortcut.alt
-            && e.metaKey === shortcut.meta
-            && e.key.toLowerCase() === shortcut.key) {{
-            e.preventDefault();
-            const btn = document.getElementById('auto-detect-btn');
-            if (btn && !btn.disabled) {{
-                autoDetect();
+        document.addEventListener('click', (e) => {{
+            const pop = document.getElementById('auto-detect-popover');
+            const mBtn = document.getElementById('auto-detect-merge-btn');
+            if (pop && pop.style.display === 'block' && !pop.contains(e.target) && e.target !== mBtn) {{
+                pop.style.display = 'none';
             }}
-        }}
-    }});
+        }});
+
+        document.addEventListener('keydown', (e) => {{
+            if (e.key === 'Escape') {{
+                const pop = document.getElementById('auto-detect-popover');
+                if (pop && pop.style.display === 'block') {{
+                    pop.style.display = 'none';
+                    return;
+                }}
+            }}
+
+            const shortcut = parseShortcut(addon.config.shortcut);
+            if (e.ctrlKey === shortcut.ctrl
+                && e.shiftKey === shortcut.shift
+                && e.altKey === shortcut.alt
+                && e.metaKey === shortcut.meta
+                && e.key.toLowerCase() === shortcut.key) {{
+                e.preventDefault();
+                const btn = document.getElementById('auto-detect-btn');
+                if (btn && !btn.disabled) {{
+                    autoDetect();
+                }}
+            }}
+        }});
+    }}
 
 
     // =========================================================================
