@@ -27,6 +27,7 @@
 
 ## 3. Settings UI & Cache Invalidation
 - Register the native dialog in `addon.py` via `mw.addonManager.setConfigAction()` and `mw.form.menuTools`.
+- Always pass the root package ID `(__package__ or __name__).split(".")[0]` (never bare `__name__` inside submodules) to `mw.addonManager.getConfig()` / `writeConfig()`, or Anki silently returns `None`.
 - Preserve unknown config keys when saving, call `editor_integration.clear_cache()` after `writeConfig()`, and avoid triggering `subprocess` binary probes on every `textChanged` keystroke (use `editingFinished` or explicit **Check** / **Browse...** actions).
 
 ## 4. Packaging & Installation

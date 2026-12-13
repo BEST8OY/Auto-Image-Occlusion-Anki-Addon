@@ -566,10 +566,11 @@ def perform_ocr(image_input, img_size=None, custom_merge_factor=None, config_ove
         custom_merge_factor: optional float overriding vertical_merge_factor.
         config_override: optional dict merged on top of addon config (for testing).
     """
+    addon_module = (__package__ or __name__).split(".")[0]
     config = {}
     if mw and hasattr(mw, "addonManager") and mw.addonManager:
         try:
-            config = mw.addonManager.getConfig(__name__) or {}
+            config = mw.addonManager.getConfig(addon_module) or {}
         except Exception:
             config = {}
     if config_override:
@@ -646,7 +647,7 @@ def perform_ocr(image_input, img_size=None, custom_merge_factor=None, config_ove
                 try:
                     if round(config.get("vertical_merge_factor", 0.8), 2) != round(effective_merge_factor, 2):
                         config["vertical_merge_factor"] = round(effective_merge_factor, 2)
-                        mw.addonManager.writeConfig(__name__, config)
+                        mw.addonManager.writeConfig(addon_module, config)
                 except Exception:
                     pass
         else:

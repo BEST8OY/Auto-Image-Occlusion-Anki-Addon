@@ -44,7 +44,8 @@ def on_mask_editor_image_loaded(editor: Editor, path_or_nid) -> None:
 
     # Build JavaScript once and cache it (config rarely changes)
     if _cached_js_code is None:
-        config = mw.addonManager.getConfig(__name__) or {}
+        addon_module = (__package__ or __name__).split(".")[0]
+        config = mw.addonManager.getConfig(addon_module) or {}
         _cached_js_code = build_injection_javascript(config)
 
     # Short delay for Svelte components to hydrate after image loads
