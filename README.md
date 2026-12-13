@@ -10,10 +10,13 @@ Automatically detect text regions in images and create Image Occlusion shapes wi
 ## Features
 
 - One-click text detection via magic wand button in the IO toolbar
-- Changeable **Merge Factor** input right next to the magic wand (scroll wheel or type to adjust line-grouping tolerance on the fly)
+- **Dual OCR engines**: System **Tesseract OCR** (default) or optional **LiteParse (`ocria-nano`)** for dark/low-contrast images (X-rays) and dense diagrams
+- **Native Anki Settings UI** (`Tools > Auto Image Occlusion Settings...` or Add-ons Config) with live binary status check and path browser
+- Changeable **Merge Factor** split button (`0.00`–`1.50`) right next to the magic wand (presets, slider, or scroll wheel)
+- Smart typographic multi-line merging (plus aligned **Title-Case** merging when Merge Factor `> 1.00`)
+- Line-aware vertical overlap resolution so stacked labels stay separate without clipping diagonal boxes
 - Keyboard shortcut: `Ctrl+Shift+X`
 - Skips existing occlusions (collision detection)
-- Merges multi-line labels (configurable & dynamically adjustable)
 - Works with 100+ Tesseract languages
 - Zero Python dependencies (no Pillow, no pytesseract, no pip downloads)
 
@@ -127,13 +130,13 @@ See [config.md](config.md) for detailed examples.
 
 ## How It Works
 
-1. User clicks button, JS captures the image as base64
-2. Image sent to Python via `pycmd()`
-3. Tesseract runs PSM 12 (sparse text detection)
-4. Words are grouped by line, filtered by confidence/size/text-length
-5. Vertically close lines are merged (e.g. multi-line labels)
-6. Collision check against existing canvas shapes
-7. Results sent back to JS, which creates `Rectangle` shapes on the canvas
+1. User clicks the toolbar button (or presses the shortcut), JS captures the image as PNG
+2. Image is sent to Python via `pycmd()`
+3. Selected OCR backend runs via subprocess (`tesseract` PSM 12 TSV or `lit` `ocria-nano` JSON)
+4. Lines are cleaned of leader-line artifacts, split across wide horizontal gaps (when word boxes are available), and filtered by confidence/size
+5. Multi-line labels are merged using typographic continuation rules (plus aligned Title-Case merging when Merge Factor `> 1.0`)
+6. Line-aware vertical overlap resolution and existing-shape collision checks run
+7. Results are sent back to JS, which creates normalized `Rectangle` shapes on the Anki canvas
 
 ## Troubleshooting
 
@@ -141,9 +144,11 @@ See [config.md](config.md) for detailed examples.
 
 **LiteParse (`lit`) not found / LLVM `lit` conflict:** If you have LLVM installed, `/usr/bin/lit` is LLVM's test runner rather than LiteParse. The add-on skips non-LiteParse binaries automatically—if auto-detection doesn't find your LiteParse `lit`, set **LiteParse (lit) Path** in **Tools > Auto Image Occlusion Settings...** (e.g., `~/.local/bin/lit` on Linux/macOS or `%APPDATA%\Python\Python312\Scripts\lit.exe` on Windows) and click **Check**. On macOS/Linux, avoid bare `pip install` into system Python if you see `externally-managed-environment`; use `uv tool install liteparse` or `pipx install liteparse` instead.
 
-**"No text detected":** Lower `min_confidence` (try 35) and `min_area_percent` (try 0.00005). Ensure image has clear, readable text.
+**"No text detected" or missed dark-background labels (e.g. X-rays):** Lower `min_confidence` (try `35`) and `min_area_percent` (try `0.00005`), or switch **OCR Backend** to `OCRia-nano (LiteParse CLI)` in **Tools > Auto Image Occlusion Settings...**.
 
-**"OCR timeout":** Image too large. Reduce to ~1920px width.
+**Multi-line Title-Case labels not merging?** Raise the toolbar **Merge Factor** above `1.00` (e.g., `1.20 Wide Spacing`).
+
+**"OCR timeout":** Image too large. Downscale images exceeding ~3000px width for optimal OCR speed.
 
 **Poor accuracy:** Adjust `min_confidence` up (fewer false positives) or down (catch more text).
 
@@ -162,7 +167,8 @@ settings_dialog.py      # Native Qt settings dialog (aqt.qt)
 ## Credits
 
 - [logseq-anki-sync](https://github.com/debanjandhar12/logseq-anki-sync) - Original auto-detection concept
-- [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) - Text detection engine
+- [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) - Default text detection engine
+- [LiteParse / OCRia-nano](https://github.com/run-llama/liteparse) - Optional neural CPU OCR backend
 - Magic wand icon: [Material Design Icons](https://materialdesignicons.com/) (mdiAutoFix)
 
 ## License
