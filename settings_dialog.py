@@ -4,6 +4,7 @@ Provides a native Qt settings UI for Auto Image Occlusion inside Anki
 (accessible via Tools > Add-ons > Config and Tools > Auto Image Occlusion Settings).
 """
 
+import html
 import os
 
 from aqt import mw
@@ -57,7 +58,7 @@ class SettingsDialog(QDialog):
         self._base_config = self._load_config()
 
         self.setWindowTitle("Auto Image Occlusion — Settings")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(560)
 
         self._build_ui()
         self._populate_fields(self._base_config)
@@ -91,13 +92,13 @@ class SettingsDialog(QDialog):
         engine_form.addRow("Tesseract Language(s):", self.lang_edit)
 
         self.tess_cmd_edit = QLineEdit()
-        self.tess_cmd_edit.setPlaceholderText("Auto-detect from PATH / standard install locations")
+        self.tess_cmd_edit.setPlaceholderText("Auto-detect from PATH / standard paths")
         self.tess_cmd_edit.editingFinished.connect(self._refresh_backend_status)
         tess_row, self.tess_browse_btn = self._make_browse_row(self.tess_cmd_edit, "Select Tesseract Executable")
         engine_form.addRow("Tesseract Path:", tess_row)
 
         self.lit_cmd_edit = QLineEdit()
-        self.lit_cmd_edit.setPlaceholderText("Auto-detect LiteParse 'lit' (optional, for OCRia-nano)")
+        self.lit_cmd_edit.setPlaceholderText("Auto-detect LiteParse 'lit' (optional)")
         self.lit_cmd_edit.editingFinished.connect(self._refresh_backend_status)
         lit_row, self.lit_browse_btn = self._make_browse_row(self.lit_cmd_edit, "Select LiteParse (lit) Executable")
         engine_form.addRow("LiteParse (lit) Path:", lit_row)
@@ -115,21 +116,24 @@ class SettingsDialog(QDialog):
         root.addWidget(engine_group)
 
         # --- 2. Detection & Filtering Group ---
-        filter_group = QGroupBox("Detection & Filtering")
+        filter_group = QGroupBox("Detection && Filtering")
         filter_form = QFormLayout(filter_group)
 
         self.min_conf_spin = QSpinBox()
         self.min_conf_spin.setRange(0, 100)
+        self.min_conf_spin.setFixedWidth(130)
         self.min_conf_spin.setToolTip("Minimum OCR confidence (0-100). Lower catches more text; higher reduces noise.")
         filter_form.addRow("Min Confidence (0–100):", self.min_conf_spin)
 
         self.min_w_spin = QSpinBox()
         self.min_w_spin.setRange(1, 500)
+        self.min_w_spin.setFixedWidth(130)
         self.min_w_spin.setSuffix(" px")
         filter_form.addRow("Min Box Width:", self.min_w_spin)
 
         self.min_h_spin = QSpinBox()
         self.min_h_spin.setRange(1, 500)
+        self.min_h_spin.setFixedWidth(130)
         self.min_h_spin.setSuffix(" px")
         filter_form.addRow("Min Box Height:", self.min_h_spin)
 
@@ -137,6 +141,7 @@ class SettingsDialog(QDialog):
         self.min_area_spin.setRange(0.0, 10.0)
         self.min_area_spin.setDecimals(4)
         self.min_area_spin.setSingleStep(0.005)
+        self.min_area_spin.setFixedWidth(130)
         self.min_area_spin.setSuffix(" %")
         self.min_area_spin.setToolTip("Minimum box area as a percentage of total image area (0.0100% = 0.0001).")
         filter_form.addRow("Min Area (% of image):", self.min_area_spin)
@@ -144,25 +149,28 @@ class SettingsDialog(QDialog):
         root.addWidget(filter_group)
 
         # --- 3. Merging & Editor UI Group ---
-        ui_group = QGroupBox("Box Merging & Shortcut")
+        ui_group = QGroupBox("Box Merging && Shortcut")
         ui_form = QFormLayout(ui_group)
 
         self.merge_factor_spin = QDoubleSpinBox()
         self.merge_factor_spin.setRange(0.0, 1.5)
         self.merge_factor_spin.setDecimals(2)
         self.merge_factor_spin.setSingleStep(0.05)
+        self.merge_factor_spin.setFixedWidth(130)
         self.merge_factor_spin.setToolTip(
-            "Max vertical gap between stacked lines as a multiple of line height (0 disables merging)."
+            "Max vertical gap between stacked lines as a multiple of line height (0 disables merging; >1.0 merges Title Case)."
         )
         ui_form.addRow("Vertical Merge Factor:", self.merge_factor_spin)
 
         self.padding_spin = QSpinBox()
         self.padding_spin.setRange(0, 50)
+        self.padding_spin.setFixedWidth(130)
         self.padding_spin.setSuffix(" px")
         self.padding_spin.setToolTip("Symmetric padding around each detected box.")
         ui_form.addRow("Box Padding:", self.padding_spin)
 
         self.shortcut_edit = QLineEdit()
+        self.shortcut_edit.setFixedWidth(180)
         self.shortcut_edit.setPlaceholderText("Ctrl+Shift+X")
         self.shortcut_edit.setToolTip("Modifiers (Ctrl, Shift, Alt, Cmd/Meta) + key, e.g. Ctrl+Shift+X or Cmd+Alt+D.")
         ui_form.addRow("Keyboard Shortcut:", self.shortcut_edit)
@@ -242,17 +250,24 @@ class SettingsDialog(QDialog):
         tess = _get_tesseract_cmd(probe_cfg)
         lit = _get_lit_cmd(probe_cfg)
 
-        tess_status = f"Tesseract: Ready ({tess})" if tess else "Tesseract: Not found"
+        if tess:
+            tess_status = f"<span style='color:#34c759;'>●</span> Tesseract: Ready ({html.escape(tess)})"
+        else:
+            tess_status = "<span style='color:#ff6961;'>●</span> Tesseract: Not found"
+
         if lit:
             has_model = _has_ocria_nano_model(lit)
             if has_model:
-                lit_status = f"OCRia-nano: Ready ({lit})"
+                lit_status = f"<span style='color:#34c759;'>●</span> OCRia-nano: Ready ({html.escape(lit)})"
             else:
-                lit_status = f"OCRia-nano: 'lit' found ({lit}), run 'lit models pull ocria-nano'"
+                lit_status = (
+                    f"<span style='color:#ff9f0a;'>●</span> OCRia-nano: 'lit' found ({html.escape(lit)}), "
+                    "run 'lit models pull ocria-nano'"
+                )
         else:
-            lit_status = "OCRia-nano: Not installed (pip install liteparse && lit models pull ocria-nano)"
+            lit_status = "<span style='color:#8e8e93;'>●</span> OCRia-nano: Not installed (optional)"
 
-        self.status_label.setText(f"{tess_status}\n{lit_status}")
+        self.status_label.setText(f"{tess_status}<br>{lit_status}")
 
     def _restore_defaults(self) -> None:
         self._populate_fields(DEFAULT_CONFIG)
