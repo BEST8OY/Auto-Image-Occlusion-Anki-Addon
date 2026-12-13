@@ -1,6 +1,8 @@
 {
+    "ocr_backend": "tesseract",
     "tesseract_lang": "eng",
     "tesseract_cmd": "",
+    "lit_cmd": "",
     "min_confidence": 48,
     "min_width": 4,
     "min_height": 4,

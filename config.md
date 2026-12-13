@@ -4,6 +4,13 @@
 
 ## Options
 
+### ocr_backend
+- **Default:** `"tesseract"`
+- OCR engine to use:
+  - `"tesseract"` — Native Tesseract CLI (default)
+  - `"ocria-nano"` — LiteParse CLI (`lit`) with OCRia-nano (`pip install liteparse && lit models pull ocria-nano`)
+  - `"auto"` — Use `ocria-nano` if `lit` + `ocria-nano` weights are installed, otherwise fall back to `tesseract`
+
 ### tesseract_lang
 - **Default:** `"eng"`
 - Tesseract language code. Use `+` for multiple: `"eng+spa+fra"`
@@ -14,6 +21,12 @@
 - Full path to the tesseract binary. Only needed if Anki can't find it automatically.
 - macOS Homebrew example: `"/opt/homebrew/bin/tesseract"`
 - Windows example: `"C:\\Program Files\\Tesseract-OCR\\tesseract.exe"`
+
+### lit_cmd
+- **Default:** `""` (auto-detect)
+- Full path to the LiteParse (`lit` / `liteparse`) executable. Only needed when using `"ocr_backend": "ocria-nano"` or `"auto"` and Anki can't find `lit` automatically.
+- macOS / Linux pipx/user example: `"~/.local/bin/lit"`
+- Windows example: `"%USERPROFILE%\\.local\\bin\\lit.exe"`
 
 ### min_confidence
 - **Default:** `48`
@@ -32,7 +45,7 @@
 - **Default:** `0.8`
 - **Range:** `0.0` to `1.5` (Recommended: `0.6` to `1.0`)
 - Maximum vertical gap allowed between lines of the same label, expressed as a multiple of line height (`gap <= factor * line_height`).
-- Multi-line labels are intelligently unified using universal typography continuation rules (lowercase continuation, unclosed parentheses, and hyphens).
+- Multi-line labels are intelligently unified using universal typography continuation rules (lowercase continuation, unclosed parentheses, and hyphens). Values `> 1.0` (e.g. `1.20`–`1.50`) also allow aligned Title-Case multi-line merging.
 - Set to `0` to disable multi-line merging entirely (each line becomes an individual occlusion).
 
 ### box_padding

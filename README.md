@@ -35,6 +35,38 @@ brew install tesseract
 
 **Additional languages:** Install via package manager (e.g. `sudo apt-get install tesseract-ocr-spa`) or download `.traineddata` files from [tessdata](https://github.com/tesseract-ocr/tessdata) into Tesseract's tessdata directory.
 
+### Optional Backend: LiteParse (`ocria-nano`)
+
+For dense or noisy diagrams, you can optionally install [LiteParse](https://github.com/run-llama/liteparse) (`lit`) with `ocria-nano` alongside Tesseract. Pulling `ocria-nano` downloads ~90 MB (ONNX weights + ONNX Runtime) to your local LiteParse cache (`~/.cache/liteparse/models/ocria-nano` on Linux/macOS, `%LOCALAPPDATA%\liteparse\models\ocria-nano` on Windows).
+
+**Linux & macOS (recommended — avoids system Python PEP 668 errors):**
+```bash
+# Using uv (recommended) or pipx:
+uv tool install liteparse
+# or: pipx install liteparse
+
+lit models pull ocria-nano
+```
+
+**Windows (PowerShell / Command Prompt):**
+```powershell
+py -m pip install liteparse
+lit models pull ocria-nano
+```
+*(If `lit` isn't recognized after installing, use `py -m liteparse.cli models pull ocria-nano` or check `%LOCALAPPDATA%\Programs\Python\Python*\Scripts\lit.exe`.)*
+
+**Alternative (Node.js / npm on any OS):**
+```bash
+npm install -g @llamaindex/liteparse
+lit models pull ocria-nano
+```
+
+**Enable in Anki:**
+1. Open **Tools > Auto Image Occlusion Settings...**
+2. Set **OCR Backend** to `OCRia-nano (LiteParse CLI)` (or `Auto`)
+3. Click **Check** — if Anki shows `Not installed`, click **Browse...** next to **LiteParse (lit) Path** and select your `lit` executable (for example `~/.local/bin/lit` on Linux/macOS or `%USERPROFILE%\.local\bin\lit.exe` on Windows)
+4. Click **Save**
+
 ### Install Addon
 
 **AnkiWeb:** Tools > Add-ons > Get Add-ons > code `1414192727`
@@ -57,11 +89,16 @@ Restart Anki. The addon is ready to use immediately with zero setup.
 
 ## Configuration
 
-**Tools > Add-ons > Auto Image Occlusion > Config**
+Open **Tools > Auto Image Occlusion Settings...** or **Tools > Add-ons > Auto Image Occlusion > Config** to edit settings in the native UI (including backend selection, binary path browsing, live detection status, thresholds, and shortcut).
+
+Default configuration values (`config.json`):
 
 ```json
 {
+    "ocr_backend": "tesseract",
     "tesseract_lang": "eng",
+    "tesseract_cmd": "",
+    "lit_cmd": "",
     "min_confidence": 48,
     "min_width": 4,
     "min_height": 4,
@@ -74,8 +111,10 @@ Restart Anki. The addon is ready to use immediately with zero setup.
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `ocr_backend` | `"tesseract"` | `"tesseract"`, `"ocria-nano"` (via LiteParse `lit`), or `"auto"` |
 | `tesseract_lang` | `"eng"` | Language code. Use `"eng+fra"` for multiple |
 | `tesseract_cmd` | `""` | Path to tesseract binary. Auto-detects if empty |
+| `lit_cmd` | `""` | Path to LiteParse `lit` binary. Auto-detects if empty |
 | `min_confidence` | `48` | OCR confidence threshold (0-100). Lower = more detections |
 | `min_width` | `4` | Minimum box width in pixels |
 | `min_height` | `4` | Minimum box height in pixels |
@@ -98,7 +137,9 @@ See [config.md](config.md) for detailed examples.
 
 ## Troubleshooting
 
-**"TesseractNotFoundError":** Tesseract isn't installed or not on PATH. Run `tesseract --version` to verify. On macOS with Homebrew, set `tesseract_cmd` in config (e.g. `"/opt/homebrew/bin/tesseract"`).
+**"TesseractNotFoundError":** Tesseract isn't installed or not on PATH. Run `tesseract --version` to verify. On macOS with Homebrew, set `tesseract_cmd` in Settings (e.g. `"/opt/homebrew/bin/tesseract"`).
+
+**LiteParse (`lit`) not found / LLVM `lit` conflict:** If you have LLVM installed, `/usr/bin/lit` is LLVM's test runner rather than LiteParse. The add-on skips non-LiteParse binaries automatically—if auto-detection doesn't find your LiteParse `lit`, set **LiteParse (lit) Path** in **Tools > Auto Image Occlusion Settings...** (e.g., `~/.local/bin/lit` on Linux/macOS or `%APPDATA%\Python\Python312\Scripts\lit.exe` on Windows) and click **Check**. On macOS/Linux, avoid bare `pip install` into system Python if you see `externally-managed-environment`; use `uv tool install liteparse` or `pipx install liteparse` instead.
 
 **"No text detected":** Lower `min_confidence` (try 35) and `min_area_percent` (try 0.00005). Ensure image has clear, readable text.
 
@@ -110,11 +151,12 @@ See [config.md](config.md) for detailed examples.
 
 ```
 __init__.py             # Addon entry point
-addon.py                # Hook registration
+addon.py                # Hook and settings menu/config registration
 editor_integration.py   # JS injection via editor_mask_editor_did_load_image hook
 js_builder.py           # Generates injected JavaScript (button, OCR flow, canvas interaction)
 message_handler.py      # pycmd() message routing (JS <-> Python)
-ocr_engine.py           # Native Tesseract runner (PSM 12, line grouping, merging)
+ocr_engine.py           # OCR runner (Tesseract CLI or optional LiteParse ocria-nano CLI)
+settings_dialog.py      # Native Qt settings dialog (aqt.qt)
 ```
 
 ## Credits

@@ -32,27 +32,36 @@ def build_injection_javascript(config):
     // NAMESPACE - Single global object for all addon state
     // =========================================================================
 
+    const pyShortcut = {json.dumps(config.get('button_shortcut', 'Ctrl+Shift+A'))};
+    const pyMergeFactor = {float(config.get('vertical_merge_factor', 0.8))};
+
     if (!window.AutoIOAddon) {{
         window.AutoIOAddon = {{
             observer: null,              // MutationObserver for initial button addition
             resetIntercepted: false,     // Track if we've wrapped resetIOImage
             ocrPending: false,           // Prevent concurrent OCR requests
             config: {{
-                topPaddingPercent: 0.10, // Add 10% padding on top of detected boxes
-                ocrTimeout: 30000,       // 30 second timeout for OCR operations
+                topPaddingPercent: 0.0,  // Python box_padding already handles padding without creating overlaps
+                ocrTimeout: 45000,       // 45 second timeout for OCR operations
                 debounceDelay: 100,      // Debounce delay for MutationObserver (ms)
                 resetDelay: 200,         // Delay after IO reset before re-adding button (ms)
-                shortcut: {json.dumps(config.get('button_shortcut', 'Ctrl+Shift+A'))},
-                verticalMergeFactor: {float(config.get('vertical_merge_factor', 0.8))}
+                shortcut: pyShortcut,
+                verticalMergeFactor: pyMergeFactor
             }}
         }};
     }}
 
     const addon = window.AutoIOAddon;
+    addon.config.shortcut = pyShortcut;
 
     try {{
+        const lastPy = localStorage.getItem('auto_io_last_py_merge_factor');
         const storedFactor = localStorage.getItem('auto_io_vertical_merge_factor');
-        if (storedFactor !== null && !isNaN(parseFloat(storedFactor))) {{
+        if (lastPy === null || Math.abs(parseFloat(lastPy) - pyMergeFactor) > 1e-4) {{
+            addon.config.verticalMergeFactor = pyMergeFactor;
+            localStorage.setItem('auto_io_last_py_merge_factor', pyMergeFactor.toString());
+            localStorage.setItem('auto_io_vertical_merge_factor', pyMergeFactor.toString());
+        }} else if (storedFactor !== null && !isNaN(parseFloat(storedFactor))) {{
             addon.config.verticalMergeFactor = parseFloat(storedFactor);
         }}
     }} catch (e) {{}}
@@ -600,10 +609,9 @@ def build_injection_javascript(config):
             // Transform coordinates from image space to canvas space
             const scaledRegions = scaleRegions(regions, imageWidth, imageHeight, boundingRect);
 
-            // Note: Collision detection is now done in Python for better accuracy
-            // Double-check as a safety measure (should be redundant)
+            // Note: Collision detection is already done in Python; this double-checks in canvas pixel space
             const existing = maskEditor.getShapes();
-            const filtered = filterOverlaps(scaledRegions, existing);
+            const filtered = filterOverlaps(scaledRegions, existing, boundingRect);
 
             if (filtered.length === 0) {{
                 alert('All detected regions already have occlusions');
@@ -706,14 +714,18 @@ def build_injection_javascript(config):
         const scaledRegions = [];
 
         for (const region of regions) {{
-            // Add configurable top padding
+            // Add configurable top padding while keeping boxes inside image bounds
             const topPadding = region.height * addon.config.topPaddingPercent;
+            const paddedTop = Math.max(0, region.top - topPadding);
+            const paddedBottom = Math.min(imageHeight, region.top + region.height);
+            const paddedLeft = Math.max(0, region.left);
+            const paddedRight = Math.min(imageWidth, region.left + region.width);
 
             scaledRegions.push({{
-                left: (region.left / imageWidth) * boundingRect.width,
-                top: ((region.top - topPadding) / imageHeight) * boundingRect.height,
-                width: (region.width / imageWidth) * boundingRect.width,
-                height: ((region.height + topPadding) / imageHeight) * boundingRect.height
+                left: (paddedLeft / imageWidth) * boundingRect.width,
+                top: (paddedTop / imageHeight) * boundingRect.height,
+                width: (Math.max(0, paddedRight - paddedLeft) / imageWidth) * boundingRect.width,
+                height: (Math.max(0, paddedBottom - paddedTop) / imageHeight) * boundingRect.height
             }});
         }}
 
@@ -725,8 +737,10 @@ def build_injection_javascript(config):
     // FILTERING - Remove overlapping regions
     // =========================================================================
 
-    function filterOverlaps(regions, existingShapes) {{
+    function filterOverlaps(regions, existingShapes, boundingRect) {{
         const filtered = [];
+        const rectW = boundingRect ? boundingRect.width : 1;
+        const rectH = boundingRect ? boundingRect.height : 1;
 
         for (const region of regions) {{
             let overlaps = false;
@@ -735,7 +749,13 @@ def build_injection_javascript(config):
                 const shapes = Array.isArray(shapeOrShapes) ? shapeOrShapes : [shapeOrShapes];
 
                 for (const shape of shapes) {{
-                    if (rectsIntersect(region, shape)) {{
+                    const scaledExisting = {{
+                        left: shape.left * rectW,
+                        top: shape.top * rectH,
+                        width: shape.width * rectW,
+                        height: shape.height * rectH
+                    }};
+                    if (rectsIntersect(region, scaledExisting)) {{
                         overlaps = true;
                         break;
                     }}

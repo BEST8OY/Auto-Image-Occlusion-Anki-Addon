@@ -1,10 +1,14 @@
 """
 OCR Engine Module
-Handles all OCR processing using native Tesseract CLI with line-based detection.
+Handles OCR processing using native Tesseract CLI (default) or optional
+LiteParse CLI (`lit` with `ocria-nano`), with line-based detection and
+syntax-aware multi-line merging.
 Zero external Python dependencies required (no Pillow, no pytesseract).
 """
 
 import csv
+import glob
+import json
 import os
 import platform
 import re
@@ -28,8 +32,10 @@ def _get_tesseract_cmd(config=None):
 
     # 1. User-configured path takes priority
     cmd = config.get("tesseract_cmd", "")
-    if cmd and (os.path.isfile(cmd) or shutil.which(cmd)):
-        return cmd
+    if cmd:
+        expanded = os.path.expandvars(os.path.expanduser(cmd))
+        if os.path.isfile(expanded) or shutil.which(expanded):
+            return expanded
 
     # 2. Check system PATH
     found = shutil.which("tesseract")
@@ -166,6 +172,232 @@ def _parse_tsv_to_dict(tsv_text):
     return result
 
 
+def _windows_startupinfo():
+    """Return Windows STARTUPINFO to suppress console windows, or None elsewhere."""
+    if platform.system() != "Windows":
+        return None
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = 0
+    return startupinfo
+
+
+def _cli_argv(cmd, *args):
+    """Build subprocess argv, wrapping Windows .cmd/.bat shims via cmd.exe /c."""
+    if platform.system() == "Windows" and cmd.lower().endswith((".cmd", ".bat")):
+        return ["cmd.exe", "/c", cmd, *args]
+    return [cmd, *args]
+
+
+def _is_liteparse_cli(cmd):
+    """Verify that `cmd` is LiteParse (`lit`), not an unrelated binary like LLVM lit."""
+    try:
+        proc = subprocess.run(
+            _cli_argv(cmd, "--help"),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            startupinfo=_windows_startupinfo(),
+        )
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        lowered = combined.lower()
+        return proc.returncode == 0 and ("ocria-nano" in lowered or "oss document parsing tool" in lowered)
+    except Exception:
+        return False
+
+
+def _get_lit_cmd(config=None):
+    """Find a valid LiteParse (`lit`) executable across macOS, Windows, and Linux."""
+    if config is None:
+        config = {}
+
+    cmd = config.get("lit_cmd", "")
+    if cmd:
+        expanded = os.path.expandvars(os.path.expanduser(cmd))
+        resolved = expanded if os.path.isfile(expanded) else shutil.which(expanded)
+        if resolved and _is_liteparse_cli(resolved):
+            return resolved
+
+    for name in ("lit", "liteparse"):
+        found = shutil.which(name)
+        if found and _is_liteparse_cli(found):
+            return found
+
+    system = platform.system()
+    home = os.path.expanduser("~")
+    candidates = []
+    if system == "Darwin":
+        for exe in ("lit", "liteparse"):
+            candidates.extend([
+                os.path.join(home, ".local", "bin", exe),
+                os.path.join(home, ".cargo", "bin", exe),
+                f"/opt/homebrew/bin/{exe}",
+                f"/usr/local/bin/{exe}",
+                os.path.join(home, ".npm-global", "bin", exe),
+            ])
+    elif system == "Windows":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        roaming_app = os.environ.get("APPDATA", "")
+        user_profile = os.environ.get("USERPROFILE", home)
+        if local_app:
+            candidates.extend(glob.glob(os.path.join(local_app, "Programs", "Python", "Python*", "Scripts", "lit.exe")))
+        if roaming_app:
+            candidates.extend(glob.glob(os.path.join(roaming_app, "Python", "Python*", "Scripts", "lit.exe")))
+            candidates.extend([
+                os.path.join(roaming_app, "npm", "lit.cmd"),
+                os.path.join(roaming_app, "npm", "liteparse.cmd"),
+            ])
+        candidates.extend([
+            os.path.join(user_profile, ".local", "bin", "lit.exe"),
+            os.path.join(user_profile, ".cargo", "bin", "lit.exe"),
+        ])
+    else:
+        for exe in ("lit", "liteparse"):
+            candidates.extend([
+                os.path.join(home, ".local", "bin", exe),
+                os.path.join(home, ".cargo", "bin", exe),
+                f"/usr/local/bin/{exe}",
+                f"/usr/bin/{exe}",
+                os.path.join(home, ".npm-global", "bin", exe),
+            ])
+
+    seen = set()
+    for path in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        if os.path.isfile(path) and _is_liteparse_cli(path):
+            return path
+
+    return None
+
+
+def _has_ocria_nano_model(lit_cmd):
+    """Return True if `ocria-nano` weights are installed for `lit_cmd`."""
+    try:
+        proc = subprocess.run(
+            _cli_argv(lit_cmd, "models", "list"),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            startupinfo=_windows_startupinfo(),
+        )
+        return proc.returncode == 0 and "ocria-nano" in (proc.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def _find_liteparse_python(lit_cmd):
+    """Locate the Python interpreter paired with a pip/uv-installed `lit` CLI, if any."""
+    bin_dir = os.path.dirname(os.path.abspath(lit_cmd))
+    names = ("python.exe", "python3.exe") if platform.system() == "Windows" else ("python3", "python")
+    for name in names:
+        candidate = os.path.join(bin_dir, name)
+        if os.path.isfile(candidate):
+            return candidate
+
+    if platform.system() != "Windows":
+        try:
+            with open(lit_cmd, "rb") as f:
+                first_line = f.readline(256).decode("utf-8", errors="ignore").strip()
+            if first_line.startswith("#!"):
+                shebang = first_line[2:].strip().split()[0]
+                if os.path.isfile(shebang):
+                    return shebang
+        except Exception:
+            pass
+    return None
+
+
+def _run_liteparse_ocria(lit_cmd, image_path, timeout=45):
+    """Run LiteParse with OCRia-nano via sibling Python (for word boxes) or `lit` CLI."""
+    startupinfo = _windows_startupinfo()
+
+    # Prefer Python API from `lit`'s own environment when available so we get WordBoxes
+    py_exe = _find_liteparse_python(lit_cmd)
+    if py_exe:
+        inline_script = (
+            "import json, sys; "
+            "from liteparse import LiteParse; "
+            "p = LiteParse(ocr_backend='ocria-nano', output_format='json', emit_word_boxes=True); "
+            "r = p.parse(sys.argv[1]); "
+            "pages = r.pages or []; "
+            "pg = pages[0] if pages else None; "
+            "out = {'width': pg.width if pg else 0, 'height': pg.height if pg else 0, "
+            "'text_items': [{'text': it.text, 'x': it.x, 'y': it.y, 'width': it.width, "
+            "'height': it.height, 'confidence': it.confidence, "
+            "'words': [{'text': w.text, 'x': w.x, 'y': w.y, 'width': w.width, 'height': w.height} "
+            "for w in (getattr(it, 'words', None) or [])]} for it in (pg.text_items if pg else [])]}; "
+            "print(json.dumps(out))"
+        )
+        try:
+            proc = subprocess.run(
+                [py_exe, "-c", inline_script, image_path],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                startupinfo=startupinfo,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                payload = json.loads(proc.stdout)
+                return (
+                    (float(payload.get("width") or 0), float(payload.get("height") or 0)),
+                    payload.get("text_items") or [],
+                )
+        except Exception:
+            pass
+
+    # Fallback: universal `lit parse` CLI JSON output (works for pip, npm, and cargo installs)
+    json_tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+            json_tmp = tmp.name
+
+        proc = subprocess.run(
+            _cli_argv(
+                lit_cmd,
+                "parse",
+                image_path,
+                "--ocr-backend", "ocria-nano",
+                "--format", "json",
+                "--quiet",
+                "-o", json_tmp,
+            ),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            startupinfo=startupinfo,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.strip() if proc.stderr else f"Return code {proc.returncode}"
+            raise RuntimeError(f"LiteParse failed: {err}")
+
+        with open(json_tmp, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        pages = data.get("pages") or []
+        if not pages:
+            return (0.0, 0.0), []
+        pg = pages[0]
+        return (
+            (float(pg.get("width") or 0), float(pg.get("height") or 0)),
+            pg.get("text_items") or [],
+        )
+    finally:
+        if json_tmp and os.path.exists(json_tmp):
+            try:
+                os.remove(json_tmp)
+            except Exception:
+                pass
+
+
 def _run_tesseract(tesseract_cmd, image_path, lang="eng", psm=12, timeout=30):
     """Run Tesseract CLI on an image and return raw TSV output."""
     cmd = [
@@ -176,13 +408,6 @@ def _run_tesseract(tesseract_cmd, image_path, lang="eng", psm=12, timeout=30):
         "--psm", str(psm),
         "tsv",
     ]
-    # On Windows, suppress the console window
-    startupinfo = None
-    if platform.system() == "Windows":
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = 0
-
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -190,7 +415,7 @@ def _run_tesseract(tesseract_cmd, image_path, lang="eng", psm=12, timeout=30):
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
-        startupinfo=startupinfo,
+        startupinfo=_windows_startupinfo(),
     )
     if proc.returncode != 0:
         err = proc.stderr.strip() if proc.stderr else f"Return code {proc.returncode}"
@@ -198,13 +423,148 @@ def _run_tesseract(tesseract_cmd, image_path, lang="eng", psm=12, timeout=30):
     return proc.stdout
 
 
-def perform_ocr(image_input, img_size=None, custom_merge_factor=None):
-    """Run native Tesseract OCR on an image and return bounding boxes.
+def _split_ocria_item_by_gap(text_val, conf_100, words, scale_x, scale_y, img_w, img_h, max_gap_factor=0.65):
+    """Split a horizontally over-merged OCRia-nano line using word boxes when wide gaps exist."""
+    if len(words) <= 1:
+        return None
+
+    scaled_words = []
+    for w in words:
+        wt = (w.get("text") or "").strip()
+        if not wt:
+            continue
+        wl = max(0, min(img_w, round(float(w.get("x", 0)) * scale_x)))
+        wt_y = max(0, min(img_h, round(float(w.get("y", 0)) * scale_y)))
+        wr = max(wl, min(img_w, round((float(w.get("x", 0)) + float(w.get("width", 0))) * scale_x)))
+        wb = max(wt_y, min(img_h, round((float(w.get("y", 0)) + float(w.get("height", 0))) * scale_y)))
+        scaled_words.append({
+            "raw_text": wt,
+            "left": wl,
+            "top": wt_y,
+            "right": wr,
+            "bottom": wb,
+            "width": wr - wl,
+            "height": wb - wt_y,
+        })
+
+    if len(scaled_words) <= 1:
+        return None
+
+    scaled_words.sort(key=lambda w: w["left"])
+    avg_h = max(1.0, sum(w["height"] for w in scaled_words) / len(scaled_words))
+    max_gap = avg_h * max_gap_factor
+
+    groups = [[scaled_words[0]]]
+    for w in scaled_words[1:]:
+        prev = groups[-1][-1]
+        if w["left"] - prev["right"] > max_gap:
+            groups.append([w])
+        else:
+            groups[-1].append(w)
+
+    if len(groups) <= 1:
+        return None
+
+    split_entries = []
+    for g in groups:
+        l = min(w["left"] for w in g)
+        t = min(w["top"] for w in g)
+        r = max(w["right"] for w in g)
+        b = max(w["bottom"] for w in g)
+        split_entries.append({
+            "raw_text": " ".join(w["raw_text"] for w in g),
+            "conf": conf_100,
+            "left": l,
+            "top": t,
+            "width": r - l,
+            "height": b - t,
+            "words": g,
+        })
+    return split_entries
+
+
+def _parse_ocria_items_to_lines(page_size, text_items, img_size, config):
+    """Convert LiteParse OCRia-nano items into cleaned line dicts for syntax-aware merging."""
+    img_w, img_h = img_size
+    page_w, page_h = page_size
+    scale_x = (img_w / page_w) if page_w > 0 else 1.0
+    scale_y = (img_h / page_h) if page_h > 0 else 1.0
+
+    raw_min_conf = config.get("min_confidence", 48)
+    min_conf = max(0, min(100, int(48 if raw_min_conf is None else raw_min_conf)))
+    min_w = config.get("min_width", 4)
+    min_h = config.get("min_height", 4)
+    min_area = img_w * img_h * config.get("min_area_percent", 0.0001)
+
+    lines = []
+    for item in text_items:
+        raw_text = (item.get("text") or "").strip()
+        if not raw_text:
+            continue
+
+        conf_val = item.get("confidence")
+        conf_100 = 100.0 if conf_val is None else float(conf_val) * 100.0
+        if conf_100 < min_conf:
+            continue
+
+        words = item.get("words") or []
+        split_entries = _split_ocria_item_by_gap(
+            raw_text, conf_100, words, scale_x, scale_y, img_w, img_h
+        )
+        if split_entries is None:
+            x = float(item.get("x", 0))
+            y = float(item.get("y", 0))
+            w = float(item.get("width", 0))
+            h = float(item.get("height", 0))
+            l = max(0, min(img_w, round(x * scale_x)))
+            t = max(0, min(img_h, round(y * scale_y)))
+            r = max(l, min(img_w, round((x + w) * scale_x)))
+            b = max(t, min(img_h, round((y + h) * scale_y)))
+            candidates = [{
+                "raw_text": raw_text,
+                "conf": conf_100,
+                "left": l,
+                "top": t,
+                "width": r - l,
+                "height": b - t,
+                "words": [{"raw_text": raw_text}],
+            }]
+        else:
+            candidates = split_entries
+
+        for entry in candidates:
+            cleaned = _clean_token_text(entry["raw_text"])
+            if not cleaned or not any(c.isalpha() for c in cleaned):
+                continue
+            if len(cleaned) == 1 and conf_100 < 85:
+                continue
+            bw = entry["width"]
+            bh = entry["height"]
+            if bw < min_w or bh < min_h or (bw * bh) < min_area:
+                continue
+            lines.append({
+                "text": cleaned,
+                "conf": conf_100,
+                "left": entry["left"],
+                "top": entry["top"],
+                "width": bw,
+                "height": bh,
+                "right": entry["left"] + bw,
+                "bottom": entry["top"] + bh,
+                "words": entry["words"],
+            })
+
+    return lines
+
+
+def perform_ocr(image_input, img_size=None, custom_merge_factor=None, config_override=None):
+    """Run OCR on an image and return merged bounding boxes.
 
     Args:
         image_input: bytes (raw image bytes) or str/Path (image file path)
         img_size: optional tuple of (width, height). Inferred if not provided.
         custom_merge_factor: optional float overriding vertical_merge_factor.
+        config_override: optional dict merged on top of addon config (for testing).
     """
     config = {}
     if mw and hasattr(mw, "addonManager") and mw.addonManager:
@@ -212,20 +572,46 @@ def perform_ocr(image_input, img_size=None, custom_merge_factor=None):
             config = mw.addonManager.getConfig(__name__) or {}
         except Exception:
             config = {}
+    if config_override:
+        config = {**config, **config_override}
 
-    tesseract_cmd = _get_tesseract_cmd(config)
-    if not tesseract_cmd:
-        system = platform.system()
-        if system == "Darwin":
-            hint = "Install via Homebrew: 'brew install tesseract' or MacPorts: 'sudo port install tesseract'."
-        elif system == "Windows":
-            hint = "Download Tesseract OCR installer from GitHub releases and install it, or configure 'tesseract_cmd'."
-        else:
-            hint = "Install via package manager: e.g. 'sudo apt install tesseract-ocr'."
-        raise RuntimeError(
-            f"Tesseract OCR binary was not found.\n{hint}\n"
-            "If Tesseract is installed in a custom location, configure 'tesseract_cmd' in Tools > Add-ons > Config."
-        )
+    backend = str(config.get("ocr_backend", "tesseract")).strip().lower()
+    if backend not in ("tesseract", "ocria-nano", "liteparse", "auto"):
+        backend = "tesseract"
+
+    lit_cmd = None
+    use_ocria = False
+    if backend in ("ocria-nano", "liteparse", "auto"):
+        lit_cmd = _get_lit_cmd(config)
+        if lit_cmd and _has_ocria_nano_model(lit_cmd):
+            use_ocria = True
+        elif backend in ("ocria-nano", "liteparse"):
+            if not lit_cmd:
+                raise RuntimeError(
+                    "LiteParse CLI ('lit') was not found.\n"
+                    "Install via: pip install liteparse && lit models pull ocria-nano\n"
+                    "Or configure 'lit_cmd' in Tools > Add-ons > Config."
+                )
+            raise RuntimeError(
+                "LiteParse was found, but the 'ocria-nano' model is not installed.\n"
+                "Run: lit models pull ocria-nano"
+            )
+
+    tesseract_cmd = None
+    if not use_ocria:
+        tesseract_cmd = _get_tesseract_cmd(config)
+        if not tesseract_cmd:
+            system = platform.system()
+            if system == "Darwin":
+                hint = "Install via Homebrew: 'brew install tesseract' or MacPorts: 'sudo port install tesseract'."
+            elif system == "Windows":
+                hint = "Download Tesseract OCR installer from GitHub releases and install it, or configure 'tesseract_cmd'."
+            else:
+                hint = "Install via package manager: e.g. 'sudo apt install tesseract-ocr'."
+            raise RuntimeError(
+                f"Tesseract OCR binary was not found.\n{hint}\n"
+                "If Tesseract is installed in a custom location, configure 'tesseract_cmd' in Tools > Add-ons > Config."
+            )
 
     temp_path = None
     try:
@@ -244,13 +630,15 @@ def perform_ocr(image_input, img_size=None, custom_merge_factor=None):
         else:
             raise ValueError(f"Unsupported image input type: {type(image_input)}")
 
-        lang = config.get("tesseract_lang", "eng")
-        psm = config.get("psm", 12)
-
-        tsv_text = _run_tesseract(tesseract_cmd, image_path, lang=lang, psm=psm)
-        data = _parse_tsv_to_dict(tsv_text)
-
-        lines = _parse_and_clean_lines(data, img_size, config)
+        if use_ocria:
+            page_size, text_items = _run_liteparse_ocria(lit_cmd, image_path)
+            lines = _parse_ocria_items_to_lines(page_size, text_items, img_size, config)
+        else:
+            lang = config.get("tesseract_lang", "eng")
+            psm = config.get("psm", 12)
+            tsv_text = _run_tesseract(tesseract_cmd, image_path, lang=lang, psm=psm)
+            data = _parse_tsv_to_dict(tsv_text)
+            lines = _parse_and_clean_lines(data, img_size, config)
 
         if custom_merge_factor is not None:
             effective_merge_factor = max(0.0, min(1.5, float(custom_merge_factor)))
@@ -264,7 +652,8 @@ def perform_ocr(image_input, img_size=None, custom_merge_factor=None):
         else:
             effective_merge_factor = max(0.0, min(1.5, float(config.get("vertical_merge_factor", 0.8))))
 
-        regions = _merge_lines_syntax_aware(lines, effective_merge_factor, img_size, config)
+        merge_config = {**config, "_v_padding_override": 0} if use_ocria else config
+        regions = _merge_lines_syntax_aware(lines, effective_merge_factor, img_size, merge_config)
         return regions
 
     except Exception as e:
@@ -455,9 +844,11 @@ def _parse_and_clean_lines(data, img_size, config):
 
         max_conf = max(w['conf'] for w in words)
         total_letters = sum(sum(1 for c in w['text'] if c.isalpha()) for w in words)
+        raw_min_conf = config.get('min_confidence', 48)
+        min_conf = max(0, min(100, int(48 if raw_min_conf is None else raw_min_conf)))
 
         # Discard lines that are clearly diagram noise (e.g. creases, shading)
-        if max_conf < 54 and total_letters < 5:
+        if max_conf < min_conf and total_letters < 5:
             continue
 
         words.sort(key=lambda w: w['left'])
@@ -471,7 +862,7 @@ def _parse_and_clean_lines(data, img_size, config):
                 if w['conf'] >= 15:
                     valid_words.append(w)
             else:
-                if w['conf'] >= 50 and w_letters >= 3:
+                if w['conf'] >= min_conf and w_letters >= 3:
                     valid_words.append(w)
 
         if not valid_words:
@@ -567,12 +958,12 @@ def _should_merge_lines(l1, l2, factor):
     overlap = max(0, overlap_r - overlap_l)
 
     # Must share alignment edge or have substantial horizontal overlap
-    aligned = (
+    edge_or_center_aligned = (
         left_diff <= max(24, 0.22 * min_w) or
         right_diff <= max(24, 0.22 * min_w) or
-        center_diff <= max(24, 0.22 * min_w) or
-        overlap >= 0.40 * min_w
+        center_diff <= max(24, 0.22 * min_w)
     )
+    aligned = edge_or_center_aligned or overlap >= 0.40 * min_w
     if not aligned:
         return False
 
@@ -584,7 +975,8 @@ def _should_merge_lines(l1, l2, factor):
             break
 
     # 1. Lowercase continuation: In standard typography, wrapped continuation lines begin with lowercase
-    if first_char_l2 and first_char_l2.islower():
+    # (guard against OCR misreading capital 'I'/'l' as '[' before a lowercase second letter, e.g. '[nsertions')
+    if first_char_l2 and first_char_l2.islower() and not (t2.startswith('[') and '[' not in t1):
         return True
 
     # 2. Unclosed parenthesis / bracket (e.g. "communis (terminal" -> "tendons)")
@@ -600,8 +992,72 @@ def _should_merge_lines(l1, l2, factor):
     if (raw_last.endswith('-') or raw_last.endswith('—') or t1.endswith('-')) and (first_char_l2 and first_char_l2.islower()):
         return True
 
+    # 5. Manual Merge Factor > 1.0: allow aligned Title-Case wraps (e.g. "Right / Atrium", "Breast / Shadow")
+    if factor > 1.0 and edge_or_center_aligned:
+        title_max_gap = avg_h * min(0.75, max(0.45, factor - 0.65))
+        if gap <= title_max_gap:
+            return True
+
     # Otherwise: Both lines are independent capitalized items or unrelated! DO NOT MERGE!
     return False
+
+
+def _resolve_vertical_overlaps(regions, min_gap=2):
+    """Trim facing vertical edges only when constituent text lines actually overlap."""
+    if len(regions) < 2:
+        return regions
+
+    ordered = sorted(range(len(regions)), key=lambda i: (regions[i]["top"], regions[i]["left"]))
+    for idx_a in range(len(ordered)):
+        i = ordered[idx_a]
+        r1 = regions[i]
+        r1_lines = r1.get("_lines") or [r1]
+
+        for idx_b in range(idx_a + 1, len(ordered)):
+            j = ordered[idx_b]
+            r2 = regions[j]
+            r1_bottom = r1["top"] + r1["height"]
+            if r2["top"] >= r1_bottom:
+                break
+
+            r2_lines = r2.get("_lines") or [r2]
+
+            # Verify that at least one pair of constituent lines actually overlaps in both X and Y
+            # so diagonally adjacent multi-line boxes aren't clipped at empty union corners.
+            lines_overlap = False
+            for a in r1_lines:
+                a_r = a["left"] + a["width"]
+                a_b = a["top"] + a["height"]
+                for b in r2_lines:
+                    b_r = b["left"] + b["width"]
+                    b_b = b["top"] + b["height"]
+                    ox = min(a_r, b_r) - max(a["left"], b["left"])
+                    oy = min(a_b, b_b) - max(a["top"], b["top"])
+                    if ox > 2 and oy > 1:
+                        lines_overlap = True
+                        break
+                if lines_overlap:
+                    break
+
+            if not lines_overlap:
+                continue
+
+            # Split vertical overlap cleanly around the midpoint between facing edges
+            mid = (r1_bottom + r2["top"]) / 2.0
+            half_gap = min_gap / 2.0
+            new_r1_bottom = int(mid - half_gap)
+            new_r2_top = int(mid + half_gap + 0.999)
+
+            if new_r1_bottom > r1["top"] + 4 and (r2["top"] + r2["height"]) > new_r2_top + 4:
+                r1["height"] = min(r1["height"], new_r1_bottom - r1["top"])
+                r2_bottom = r2["top"] + r2["height"]
+                if new_r2_top > r2["top"]:
+                    r2["top"] = new_r2_top
+                    r2["height"] = r2_bottom - r2["top"]
+
+    for r in regions:
+        r.pop("_lines", None)
+    return regions
 
 
 def _merge_lines_syntax_aware(lines, factor, img_size, config):
@@ -614,6 +1070,7 @@ def _merge_lines_syntax_aware(lines, factor, img_size, config):
 
     img_w, img_h = img_size
     padding_px = config.get('box_padding', 4)
+    v_padding_px = config.get('_v_padding_override', padding_px)
 
     n = len(lines)
     parent = list(range(n))
@@ -658,15 +1115,19 @@ def _merge_lines_syntax_aware(lines, factor, img_size, config):
 
         # Symmetric padding
         pad_l = max(0, left_x - padding_px)
-        pad_t = max(0, top_y - padding_px)
+        pad_t = max(0, top_y - v_padding_px)
         pad_r = min(img_w, right_x + padding_px)
-        pad_b = min(img_h, bottom_y + padding_px)
+        pad_b = min(img_h, bottom_y + v_padding_px)
 
         results.append({
             'left': pad_l,
             'top': pad_t,
             'width': pad_r - pad_l,
             'height': pad_b - pad_t,
+            '_lines': [
+                {'left': l['left'], 'top': l['top'], 'width': l['width'], 'height': l['height']}
+                for l in g
+            ],
         })
 
-    return results
+    return _resolve_vertical_overlaps(results)
